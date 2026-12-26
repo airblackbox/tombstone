@@ -1,5 +1,7 @@
 # Tombstone
 
+[![tests](https://github.com/airblackbox/tombstone/actions/workflows/tests.yml/badge.svg)](https://github.com/airblackbox/tombstone/actions/workflows/tests.yml)
+
 **Prove a person's data is gone from your AI pipeline. Every copy. With a receipt an auditor can check without trusting you.**
 
 Personal data does not stay in one table. It gets copied into a marketing export, embedded into a vector store, rolled into a training set, cached by an agent. When that person says "delete me", you have to cover all of it, and you have to be able to prove you did.
@@ -38,7 +40,7 @@ vault.copy_to("jose-rios", "vector_store", "ml_training_set", kind="derive")
 vault.erase("jose-rios")                       # destroy the one key every copy shares
 
 cert = vault.erasure_certificate("jose-rios", anchor=RekorAnchor())
-ok, msg = vault.check_erasure_certificate(cert, RekorAnchor())
+ok, msg = vault.check_erasure_certificate(cert, RekorAnchor())   # issuer: re-check against the ledger
 ```
 
 The certificate holds:
@@ -47,7 +49,42 @@ The certificate holds:
 - a Merkle inclusion proof for the erase entry, checkable with `Ledger.check_inclusion()` and nothing else. You never have to hand over the rest of the log.
 - the anchor receipt: the ledger root at that moment, published to Rekor, with the log index
 
-No personal data appears in the certificate or the ledger. Only hash commitments.
+No personal data appears in the certificate or the ledger. Only hash commitments and the subject id you chose, so use an opaque id (a user number, not an email address) if the certificate will leave your company.
+
+## From the command line
+
+When a person asks to be forgotten:
+
+```bash
+tombstone forget jose-rios                                   # destroy the key: every copy dies
+tombstone certificate jose-rios --anchor rekor -o cert.json  # write the certificate, anchored in Rekor
+```
+
+`--anchor rekor` publishes one hash (the ledger root, no personal data) to Sigstore's public log. Leave it off to stay offline; the certificate then says it has no independent anchor.
+
+### Verify a certificate (anyone can do this)
+
+Hand `cert.json` to an auditor, a regulator or the person themselves. They need only Tombstone and the file, not access to your systems:
+
+```bash
+pip install tombstone-ai
+tombstone verify cert.json
+```
+
+Example output (your values will differ):
+
+```
+Erasure certificate for 'jose-rios'
+  [PASS] erase event: 'jose-rios' erased at 2026-12-26 01:24:41 UTC (log entry #2)
+  [PASS] inclusion proof: entry #2 is in a log of 3 entries with root 57a0eb1c1bcc6759...
+  [PASS] issuer report: issuer reported the key destroyed and its ledger intact (self-reported: re-check with --data if you hold the ledger)
+  [PASS] external anchor: anchored in rekor at log index 2969321410, published 2026-12-26 01:24:43 UTC (signing key fingerprint 7df2cf586051e03c)
+VERIFIED.
+```
+
+It checks that the erase event was not edited, that a Merkle proof places it in the log, and that the log root it leads to was published in Rekor (fetched live and signature-checked). `--strict` fails on warnings (no anchor, or a local one), `--json` gives machine-readable output, `--offline` skips the Rekor lookup. If you hold the ledger, add `--data tombstone_data` to also re-check it against the live log. From Python: `tombstone.verify_certificate(cert)`.
+
+What it cannot prove: that every copy of the data was encrypted with Tombstone to begin with. A copy written somewhere without Tombstone is not covered by the key destruction.
 
 ## Guard the agents
 
@@ -136,10 +173,18 @@ Each has a runnable demo. Run from the repo root.
 ## Install
 
 ```bash
-pip install .                     # core: cryptography only
-pip install ".[cockpit]"          # adds flask for the browser demo
-pip install ".[langchain]"        # adds langchain-core for guarded LangChain tools
-pytest tests/                     # 55 tests: attacks, guard, proxy, anchoring, certificates
+pip install tombstone-ai               # core: cryptography only
+pip install "tombstone-ai[cockpit]"    # adds flask for the browser demo
+pip install "tombstone-ai[langchain]"  # adds langchain-core for guarded LangChain tools
+```
+
+The package is `tombstone-ai` on PyPI (the name `tombstone` belongs to an unrelated project). You still `import tombstone`, and the command is `tombstone`.
+
+From a clone, for development:
+
+```bash
+pip install -e ".[dev]"
+pytest tests/                          # 76 tests: attacks, guard, proxy, anchoring, certificates, CLI
 ```
 
 Python 3.10+. Apache 2.0.

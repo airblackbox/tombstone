@@ -122,6 +122,21 @@ class Ledger:
             self._write_head(self._count, self._tip)
             return entry
 
+    @staticmethod
+    def compute_entry_hash(entry: dict) -> str:
+        """Recompute an entry's hash from the fields it asserts. Lets anyone
+        holding a single entry (e.g. inside a certificate) confirm that its
+        subject, type and timestamp are the ones that were hashed into the log."""
+        body = {
+            "index": entry["index"],
+            "timestamp": entry["timestamp"],
+            "subject_id": entry["subject_id"],
+            "event_type": entry["event_type"],
+            "data_commitment": entry["data_commitment"],
+            "prev_hash": entry["prev_hash"],
+        }
+        return _hash(json.dumps(body, sort_keys=True).encode())
+
     def verify(self) -> tuple[bool, str]:
         """
         Walk the whole chain and confirm nothing has been tampered with.
@@ -136,16 +151,7 @@ class Ledger:
             if entry["prev_hash"] != prev_hash:
                 return False, f"entry {i}: prev_hash does not match the chain"
             # 2. Recompute this entry's hash from its body and compare.
-            body = {
-                "index": entry["index"],
-                "timestamp": entry["timestamp"],
-                "subject_id": entry["subject_id"],
-                "event_type": entry["event_type"],
-                "data_commitment": entry["data_commitment"],
-                "prev_hash": entry["prev_hash"],
-            }
-            body_bytes = json.dumps(body, sort_keys=True).encode()
-            if _hash(body_bytes) != entry["entry_hash"]:
+            if self.compute_entry_hash(entry) != entry["entry_hash"]:
                 return False, f"entry {i}: contents were altered (hash mismatch)"
             prev_hash = entry["entry_hash"]
 

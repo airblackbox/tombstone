@@ -117,16 +117,20 @@ class RekorAnchor:
     A local ECDSA P-256 key signs each statement. Only the PUBLIC key goes to
     Rekor. The private key is stored PEM-encoded at `key_path` (created on
     first use, mode 0600). `transport` can be swapped for testing.
+
+    Pass `key_path=None` for a verify-only client: it can check receipts but
+    never creates or loads a signing key, so a third party verifying a
+    certificate leaves nothing behind on disk.
     """
 
     name = "rekor"
 
-    def __init__(self, url: str = REKOR_PUBLIC_URL, key_path: str = ".tombstone_anchor_key.pem",
+    def __init__(self, url: str = REKOR_PUBLIC_URL, key_path: str | None = ".tombstone_anchor_key.pem",
                  transport=None):
         self.url = url.rstrip("/")
-        self.key_path = Path(key_path)
+        self.key_path = Path(key_path) if key_path is not None else None
         self._transport = transport or _default_transport
-        self._key = self._load_or_create_key()
+        self._key = self._load_or_create_key() if self.key_path is not None else None
 
     # ---- keys ----
 
@@ -144,6 +148,8 @@ class RekorAnchor:
         return key
 
     def public_key_pem(self) -> bytes:
+        if self._key is None:
+            raise AnchorError("verify-only RekorAnchor (key_path=None) has no signing key")
         return self._key.public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
         )
@@ -151,6 +157,8 @@ class RekorAnchor:
     # ---- publish / verify ----
 
     def publish(self, size: int, root_hex: str) -> dict:
+        if self._key is None:
+            raise AnchorError("verify-only RekorAnchor (key_path=None) cannot publish")
         stmt = statement_bytes(size, root_hex)
         digest = hashlib.sha256(stmt).hexdigest()
         sig = self._key.sign(stmt, ec.ECDSA(hashes.SHA256()))
@@ -190,14 +198,21 @@ class RekorAnchor:
     def verify(self, size: int, root_hex: str, receipt: dict) -> tuple[bool, str]:
         """Fetch the entry back from Rekor and confirm it commits to this
         size and root under the public key in the receipt."""
+        ok, msg, _ = self.verify_entry(size, root_hex, receipt)
+        return ok, msg
+
+    def verify_entry(self, size: int, root_hex: str, receipt: dict) -> tuple[bool, str, dict]:
+        """Like verify(), but also returns what Rekor itself says about the
+        entry (log index, integrated time, signing key), taken from Rekor's
+        response rather than from the receipt, which the issuer wrote."""
         stmt = statement_bytes(size, root_hex)
         digest = hashlib.sha256(stmt).hexdigest()
         if receipt.get("statement_sha256") != digest:
-            return False, "receipt statement does not match this size/root"
+            return False, "receipt statement does not match this size/root", {}
 
         status, body = self._transport("GET", f"{self.url}/api/v1/log/entries/{receipt.get('uuid')}", None)
         if status != 200:
-            return False, f"rekor lookup failed (HTTP {status})"
+            return False, f"rekor lookup failed (HTTP {status})", {}
         try:
             _, info = next(iter(json.loads(body).items()))
             spec = json.loads(base64.b64decode(info["body"]))["spec"]
@@ -205,13 +220,21 @@ class RekorAnchor:
             logged_sig = base64.b64decode(spec["signature"]["content"])
             logged_pub = base64.b64decode(spec["signature"]["publicKey"]["content"])
         except (ValueError, KeyError, StopIteration, TypeError) as e:
-            return False, f"rekor entry could not be decoded: {e}"
+            return False, f"rekor entry could not be decoded: {e}", {}
 
+        facts = {
+            "log_index": info.get("logIndex"),
+            "integrated_time": info.get("integratedTime"),
+            "public_key_pem": logged_pub.decode(errors="replace"),
+        }
         if logged_digest != digest:
-            return False, "rekor entry commits to a different statement"
+            return False, "rekor entry commits to a different statement", facts
+        claimed_pub = receipt.get("public_key_pem")
+        if claimed_pub and claimed_pub.strip() != logged_pub.decode(errors="replace").strip():
+            return False, "the public key in the receipt is not the one recorded in rekor", facts
         try:
             pub = serialization.load_pem_public_key(logged_pub)
             pub.verify(logged_sig, stmt, ec.ECDSA(hashes.SHA256()))
         except Exception:
-            return False, "signature in the rekor entry does not verify over this statement"
-        return True, f"anchored in rekor at log index {info.get('logIndex')}"
+            return False, "signature in the rekor entry does not verify over this statement", facts
+        return True, f"anchored in rekor at log index {info.get('logIndex')}", facts

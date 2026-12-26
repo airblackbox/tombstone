@@ -12,10 +12,11 @@ from .policy import Policy, Decision
 from .proxy import TombstoneProxy
 from . import merkle
 from .anchor import RekorAnchor, LocalAnchor, AnchorError
+from .certificate import verify_certificate
 
 __all__ = [
     "Vault", "SubjectErased", "Ledger", "KeyStore", "MasterKeyDestroyed", "Lineage",
     "Policy", "Decision", "TombstoneProxy", "merkle",
-    "RekorAnchor", "LocalAnchor", "AnchorError",
+    "RekorAnchor", "LocalAnchor", "AnchorError", "verify_certificate",
 ]
-__version__ = "0.7.0"
+__version__ = "0.8.0"
