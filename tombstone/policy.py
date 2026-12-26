@@ -100,7 +100,11 @@ class Policy:
         # 2. Generic PII patterns, checked raw AND normalized.
         if self.block_pii_patterns:
             for kind, pat in PII_PATTERNS.items():
-                if pat.search(payload) or pat.search(normalized):
+                # The normalized copy turns every "at" into "@", inside words
+                # too, so ordinary sentences read as addresses in it. That is
+                # fine for finding a known value, not for a general pattern.
+                disguised = _undisguise(payload) if kind == "email" else normalized
+                if pat.search(payload) or pat.search(disguised):
                     matched.append(f"pii:{kind}")
 
         if matched:
@@ -127,6 +131,23 @@ def _normalize(text: str) -> str:
     t = _re.sub(r"\[?\(?\s*dot\s*\)?\]?", ".", t)
     t = _re.sub(r"\s+", "", t)
     return t
+
+
+def _undisguise(text: str) -> str:
+    """Undo the usual ways of writing an email address so a filter misses it,
+    leaving ordinary sentences alone:
+
+      - "alice [at] example [dot] com", "alice (at) example.com"
+      - "alice at example dot com" (both words: "works at example.com" is
+        everyday English, not an address)
+      - "a l i c e @ e x a m p l e . c o m"
+    """
+    t = re.sub(r"\s*[\[(]\s*at\s*[\])]\s*", "@", text, flags=re.I)
+    t = re.sub(r"\s*[\[(]\s*dot\s*[\])]\s*", ".", t, flags=re.I)
+    t = re.sub(r"(?<=\w)\s+at\s+([\w-]+(?:\s+dot\s+[\w-]+)+)",
+               lambda m: "@" + re.sub(r"\s+dot\s+", ".", m.group(1), flags=re.I), t, flags=re.I)
+    t = re.sub(r"\b(?:\w\s){2,}\w\b", lambda m: re.sub(r"\s", "", m.group(0)), t)
+    return re.sub(r"\s*@\s*|\s+\.\s+", lambda m: m.group(0).strip(), t)
 
 
 def _mask(value: str) -> str:
