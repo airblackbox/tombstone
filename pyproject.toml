@@ -1,19 +1,36 @@
 [project]
-name = "tombstone"
-version = "0.7.0"
+name = "tombstone-ai"
+version = "0.8.0"
 description = "Provable erasure for AI data pipelines: crypto-shred every copy, prove it on an externally anchored ledger, and guard the agents that touch the data"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42.0"]
 license = "Apache-2.0"
 readme = "README.md"
-keywords = ["gdpr", "erasure", "crypto-shredding", "audit-log", "ai-agents", "mcp", "transparency-log"]
+keywords = ["gdpr", "erasure", "crypto-shredding", "audit-log", "ai-agents", "mcp", "transparency-log", "chroma", "mem0", "vector-database"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Security :: Cryptography",
+    "Topic :: Software Development :: Libraries",
+]
+
+[project.scripts]
+tombstone = "tombstone.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/airblackbox/tombstone"
+Source = "https://github.com/airblackbox/tombstone"
+Issues = "https://github.com/airblackbox/tombstone/issues"
 
 [project.optional-dependencies]
 cockpit = ["flask"]
 langchain = ["langchain-core"]
+chroma = ["chromadb>=1.0"]
+mem0 = ["mem0ai>=2.2,<3"]
+dev = ["pytest", "build", "twine"]
 
 [build-system]
 requires = ["setuptools>=77"]
