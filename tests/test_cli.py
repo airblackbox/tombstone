@@ -19,7 +19,7 @@ from test_anchor import FakeRekor
 def data(tmp_path):
     """A vault with one person's data spread across two locations."""
     d = tmp_path / "tombstone_data"
-    v = Vault(str(d))
+    v = Vault(str(d), key_dir=str(tmp_path / "keys"))
     v.record("jose", "Jose Rios, jose@example.com", location="users_table")
     v.store_at("jose", "vector_store", "Jose profile")
     return d
@@ -186,3 +186,60 @@ def test_verify_only_rekor_client_makes_no_key(tmp_path, monkeypatch):
 def test_malformed_certificates_fail_cleanly(junk):
     report = verify_certificate(junk)
     assert report["ok"] is False
+
+
+# ---- who signed it, and where the keys were -------------------------------------
+
+def test_expect_key_pins_the_issuer(data, tmp_path, fake_rekor, capsys):
+    cert = tmp_path / "cert.json"
+    assert _run(capsys, "fingerprint", "--data", data)[0] == 1  # no key yet
+    _run(capsys, "forget", "jose", "--data", data)
+    _run(capsys, "certificate", "jose", "--data", data, "--anchor", "rekor", "-o", cert)
+    assert main(["fingerprint", "--data", str(data)]) == 0
+    fp = capsys.readouterr().out.strip()
+
+    code, out = _run(capsys, "verify", cert, "--strict", "--expect-key", fp.upper())
+    assert code == 0 and "[PASS] signer" in out and fp in out
+    code, out = _run(capsys, "verify", cert, "--expect-key", "ab" * 32)
+    assert code == 1 and "signed by a different key" in out
+    # A shortened fingerprint is easy to forge, so it is refused outright.
+    with pytest.raises(SystemExit):
+        main(["verify", str(cert), "--expect-key", fp[:16]])
+
+
+def test_expect_key_catches_a_borrowed_key_and_a_missing_anchor(data, fake_rekor):
+    from tombstone.anchor import key_fingerprint
+    cert = _anchored_cert(data, fake_rekor)
+    fp = key_fingerprint(cert["anchor"]["anchor"]["public_key_pem"])
+    assert verify_certificate(cert, online=False, expect_key=fp)["ok"]
+
+    forged = copy.deepcopy(cert)  # right public key, signature over something else
+    forged["anchor"]["anchor"]["signature_b64"] = "AAAA"
+    assert _statuses(verify_certificate(forged, online=False, expect_key=fp))["signer"] == "fail"
+    assert _statuses(verify_certificate({**cert, "anchor": None}, expect_key=fp))["signer"] == "fail"
+
+
+def test_keys_inside_the_data_folder_are_called_out(tmp_path, capsys):
+    d = tmp_path / "all_in_one"
+    Vault(str(d)).record("jose", "x")
+    code, out = _run(capsys, "forget", "jose", "--data", d)
+    assert code == 0 and "WARNING: your keys are stored inside the data folder" in out
+    cert = tmp_path / "cert.json"
+    _run(capsys, "certificate", "jose", "--data", d, "-o", cert)
+    code, out = _run(capsys, "verify", cert)
+    assert code == 0 and "[WARN] key storage" in out
+
+
+def test_forget_reports_vectors_it_cannot_reach(data, tmp_path, capsys):
+    Vault(str(data)).note_indexed("jose", "chroma:docs")
+    code, out = _run(capsys, "forget", "jose", "--data", data)
+    assert code == 0 and "STILL TO DO" in out and "chroma:docs" in out
+    code, out = _run(capsys, "certificate", "jose", "--data", data)
+    assert code == 1 and "have not been deleted" in out
+
+
+def test_moved_key_folder(data, tmp_path, capsys):
+    (tmp_path / "keys").rename(tmp_path / "moved")
+    code, out = _run(capsys, "forget", "jose", "--data", data)
+    assert code == 1 and "no keys found" in out
+    assert _run(capsys, "forget", "jose", "--data", data, "--keys", tmp_path / "moved")[0] == 0

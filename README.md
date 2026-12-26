@@ -2,13 +2,13 @@
 
 [![tests](https://github.com/airblackbox/tombstone/actions/workflows/tests.yml/badge.svg)](https://github.com/airblackbox/tombstone/actions/workflows/tests.yml)
 
-**Prove a person's data is gone from your AI pipeline. Every copy. With a receipt an auditor can check without trusting you.**
+**Other tools prove you deleted the row. Tombstone makes the copies you missed unreadable, backups included, and gives you a receipt anyone can check.**
 
 Personal data does not stay in one table. It gets copied into a marketing export, embedded into a vector store, rolled into a training set, cached by an agent. When that person says "delete me", you have to cover all of it, and you have to be able to prove you did.
 
 Tombstone is a small Python library that does three things:
 
-- **Erases everywhere at once.** Each person's data is encrypted under their own key before it touches disk, in every location. Erasure destroys the key. Every copy becomes permanent noise in the same instant, including copies you cannot reach.
+- **Erases everywhere at once.** Each person's data is encrypted under their own key before it touches disk, in every location. Erasure destroys the key. Every encrypted copy becomes permanent noise in the same instant, including copies you cannot reach, as long as [the key itself was not in your backups](#keep-the-keys-out-of-your-backups).
 - **Proves it on a ledger nobody can quietly rewrite.** Every store, copy, decision and erasure is one entry in a hash-chained, Merkle-tree ledger. The ledger's root can be anchored in [Sigstore Rekor](https://rekor.sigstore.dev), a public append-only log, so rewriting history would mean rewriting a log you don't control.
 - **Guards the agents that touch the data.** An MCP proxy or a two-line wrapper sits between your AI agents and your tools. It blocks destructive calls on protected paths, blocks tool arguments that carry a protected person's data, kills runaway loops, and records every decision to the same ledger.
 
@@ -27,12 +27,90 @@ You will watch one person's data spread across four locations, get erased with a
 
 Add `TOMBSTONE_REKOR=1` to anchor the certificate in Sigstore Rekor for real. The certificate then carries a log index anyone can look up.
 
+## The Backup Resurrection Test
+
+You deleted someone. Last night's backup still has them. Restore it: are they back?
+
+```bash
+pip install chromadb                       # optional: adds a real vector database to the test
+python demo/backup_resurrection_test.py
+```
+
+| After deleting the person and restoring the backup | SQLite | CSV export | Chroma documents |
+|---|---|---|---|
+| Plain delete | back | back | back |
+| Tombstone, keys stored inside the data folder | back | back | back |
+| **Tombstone, keys stored apart** | **unreadable** | **unreadable** | **unreadable** |
+
+With a plain delete, the test also finds the person's text still sitting in the live SQLite and Chroma files. Databases mark deleted space as free long before they overwrite it.
+
+### Keep the keys out of your backups
+
+The middle row is the one mistake that undoes everything: a backup that holds both the data and its key can bring an erased person back. Give the keys their own folder, once, and the vault remembers it:
+
+```python
+vault = Vault("tombstone_data", key_dir="/var/lib/tombstone-keys")
+```
+
+- Leave that folder out of your normal data backups.
+- You do need some copy of the keys, because losing them loses everyone's data. Keep key backups separately and expire them within your deletion deadline. Until an old key backup expires, it can undo an erasure.
+- Already have a vault? Move its `keys` folder somewhere else and pass the new place as `key_dir`. Backups you took before the move still contain the keys.
+
+`tombstone forget` warns when keys and data share a folder, and certificates say so too.
+
+### What it does not cover
+
+- **Embedding vectors.** A vector database needs the raw numbers to search. Tombstone deletes them from the live index, but they can remain in old backups, and embeddings can leak something about the text they came from. Keep index backups short-lived.
+- **Copies written without Tombstone**: logs, prompts sent to a model provider, a model already trained on the data.
+- **The subject id.** It stays readable in the ledger and next to encrypted values. Use an opaque id, not an email address.
+
+## Use it with what you already run
+
+### Chroma
+
+```python
+import chromadb
+from tombstone import Vault
+from tombstone.integrations.chroma import ProtectedCollection     # pip install "tombstone-ai[chroma]"
+
+vault = Vault("tombstone_data", key_dir="/var/lib/tombstone-keys")
+client = chromadb.PersistentClient("chroma_db")
+docs = ProtectedCollection(client.get_or_create_collection("docs"), vault)
+
+docs.add("user-42", ids=["m1"], documents=["Allergic to peanuts"])
+docs.query("any allergies?", subject_id="user-42")["documents"]    # search works as usual
+
+vault.erase("user-42")                                             # key destroyed, vectors deleted
+```
+
+### Mem0
+
+```python
+from mem0 import Memory
+from tombstone.integrations.mem0 import protect_mem0              # pip install "tombstone-ai[mem0]"
+
+memory = protect_mem0(Memory(), vault)      # then use Mem0 as before
+memory.add("I'm allergic to peanuts", user_id="user-42")
+vault.erase("user-42")
+```
+
+Mem0 also keeps recent raw messages and a change history in a separate SQLite file. In our test against Mem0 2.2.1, its own `delete_all()` left a user's words readable in both. With Tombstone all of it is encrypted per user. Keyword search is turned off, because it needs plain text; see the module's notes for the other limits.
+
+### Anything else
+
+Encrypt a value, store it wherever you like, and it dies with the person's key:
+
+```python
+token = vault.encrypt("user-42", "Allergic to peanuts", context="row-1")   # a string: put it in any column
+vault.decrypt(token, context="row-1")
+```
+
 ## The erasure certificate
 
 ```python
 from tombstone import Vault, RekorAnchor
 
-vault = Vault("tombstone_data")
+vault = Vault("tombstone_data", key_dir="/var/lib/tombstone-keys")
 ref = vault.record("jose-rios", "Jose Rios, jose@example.com", location="users_table")
 vault.store_at("jose-rios", "vector_store", "profile embedding source")   # a real encrypted copy
 vault.copy_to("jose-rios", "vector_store", "ml_training_set", kind="derive")
@@ -78,11 +156,18 @@ Erasure certificate for 'jose-rios'
   [PASS] erase event: 'jose-rios' erased at 2026-12-26 01:24:41 UTC (log entry #2)
   [PASS] inclusion proof: entry #2 is in a log of 3 entries with root 57a0eb1c1bcc6759...
   [PASS] issuer report: issuer reported the key destroyed and its ledger intact (self-reported: re-check with --data if you hold the ledger)
-  [PASS] external anchor: anchored in rekor at log index 2969321410, published 2026-12-26 01:24:43 UTC (signing key fingerprint 7df2cf586051e03c)
+  [PASS] key storage: issuer reported keys kept in a separate folder from the data (self-reported)
+  [PASS] external anchor: anchored in rekor at log index 2969321410, published 2026-12-26 01:24:43 UTC (signing key fingerprint 7df2cf58...)
 VERIFIED.
 ```
 
 It checks that the erase event was not edited, that a Merkle proof places it in the log, and that the log root it leads to was published in Rekor (fetched live and signature-checked). `--strict` fails on warnings (no anchor, or a local one), `--json` gives machine-readable output, `--offline` skips the Rekor lookup. If you hold the ledger, add `--data tombstone_data` to also re-check it against the live log. From Python: `tombstone.verify_certificate(cert)`.
+
+**Check who issued it.** Anyone can publish to Rekor, so on its own this shows that *someone* signed the certificate. If you issue certificates, run `tombstone fingerprint` and publish the result somewhere people already trust, such as your website. They can then require it:
+
+```bash
+tombstone verify cert.json --expect-key <your fingerprint>
+```
 
 What it cannot prove: that every copy of the data was encrypted with Tombstone to begin with. A copy written somewhere without Tombstone is not covered by the key destruction.
 
@@ -161,6 +246,7 @@ Each has a runnable demo. Run from the repo root.
 
 | What | Demo | Notes |
 |---|---|---|
+| **Backup Resurrection Test** | `python demo/backup_resurrection_test.py` | delete, restore a backup, look for the person |
 | Five-step erasure thesis | `python demo/demo.py` | store, verify, read, erase, prove |
 | Lineage across systems | `python demo/demo_lineage.py` | `vault.lineage.graph()`, `locations()`, `trace()` |
 | Containment by key inheritance | `python demo/demo_containment.py` | `verify_erasure_coverage()` walks every copy |
@@ -174,6 +260,8 @@ Each has a runnable demo. Run from the repo root.
 
 ```bash
 pip install tombstone-ai               # core: cryptography only
+pip install "tombstone-ai[chroma]"     # adds the Chroma connector
+pip install "tombstone-ai[mem0]"       # adds the Mem0 connector
 pip install "tombstone-ai[cockpit]"    # adds flask for the browser demo
 pip install "tombstone-ai[langchain]"  # adds langchain-core for guarded LangChain tools
 ```
@@ -184,7 +272,7 @@ From a clone, for development:
 
 ```bash
 pip install -e ".[dev]"
-pytest tests/                          # 76 tests: attacks, guard, proxy, anchoring, certificates, CLI
+pytest tests/                          # connector tests are skipped unless chromadb and mem0ai are installed
 ```
 
 Python 3.10+. Apache 2.0.

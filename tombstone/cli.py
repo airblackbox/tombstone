@@ -4,6 +4,7 @@ cli.py  -  the `tombstone` command.
     tombstone forget SUBJECT              crypto-shred everything stored for SUBJECT
     tombstone certificate SUBJECT -o FILE write an erasure certificate
     tombstone verify FILE                 check a certificate (anyone can run this)
+    tombstone fingerprint                 show the key your certificates are signed with
 
 Data is read from ./tombstone_data unless you pass --data DIR. Recording data
 is done from Python (Vault.record / Vault.store_at); the CLI covers the steps
@@ -14,12 +15,14 @@ Exit codes: 0 ok, 1 a check failed or the action was refused, 2 bad usage.
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
 from . import __version__
-from .anchor import REKOR_PUBLIC_URL, AnchorError, LocalAnchor, RekorAnchor
-from .certificate import FAIL, PASS, WARN, verify_certificate
+from .anchor import REKOR_PUBLIC_URL, AnchorError, LocalAnchor, RekorAnchor, key_fingerprint
+from .certificate import FAIL, PASS, WARN, normalize_fingerprint, verify_certificate
+from .vault import KeyFolderError, Vault
 
 DEFAULT_DATA = "tombstone_data"
 _MARK = {PASS: "PASS", FAIL: "FAIL", WARN: "WARN"}
@@ -30,12 +33,23 @@ def _err(msg: str) -> int:
     return 1
 
 
-def _open_vault(data_dir: str):
+def _open_vault(data_dir: str, key_dir: str | None = None):
     """Open an EXISTING vault. Refuse rather than silently create an empty one."""
     if not (Path(data_dir) / "ledger.jsonl").exists():
         return None
-    from .vault import Vault
-    return Vault(data_dir)
+    return Vault(data_dir, key_dir=key_dir)
+
+
+def _next_steps(vault, args) -> None:
+    pending = vault.pending_index_deletions(args.subject)
+    if pending:
+        print(f"STILL TO DO: search vectors remain in {', '.join(pending)}.")
+        print("  From the Python app connected to that index, run:")
+        print(f"  vault.delete_indexed({args.subject!r})")
+        print("  No certificate can be issued until that is done.")
+    else:
+        print(f"Next: tombstone certificate {shlex.quote(args.subject)} --data {shlex.quote(args.data)} "
+              "-o certificate.json")
 
 
 def _no_vault(data_dir: str) -> int:
@@ -45,7 +59,7 @@ def _no_vault(data_dir: str) -> int:
 # ---- forget ---------------------------------------------------------------
 
 def cmd_forget(args) -> int:
-    vault = _open_vault(args.data)
+    vault = _open_vault(args.data, args.keys)
     if vault is None:
         return _no_vault(args.data)
     events = vault.ledger.events_for(args.subject)
@@ -53,27 +67,32 @@ def cmd_forget(args) -> int:
         return _err(f"nothing has been recorded for '{args.subject}'; check the subject id")
     already = any(e["event_type"] == "erase" for e in events) and not vault.keys.has_key(args.subject)
     if already:
-        print(f"'{args.subject}' was already erased. Nothing to do.")
-        print(f"Next: tombstone certificate {args.subject} --data {args.data} -o {args.subject}-erasure.json")
+        print(f"'{args.subject}' was already erased. The key is gone.")
+        _next_steps(vault, args)
         return 0
     footprint = sorted(vault.lineage.locations(args.subject) - {"external"})
     entry = vault.erase(args.subject)
     print(f"Erased '{args.subject}': key destroyed, every encrypted copy is now unreadable.")
+    if not vault.keys_are_separate:
+        print("  WARNING: your keys are stored inside the data folder. A backup of that folder from")
+        print("  before now can bring this person back. Delete those backups, and keep keys apart")
+        print("  (see 'Keep the keys out of your backups' in the README).")
     if footprint:
         print(f"  copies covered: {', '.join(footprint)}")
     print(f"  logged as ledger entry #{entry['index']}")
-    print(f"Next: tombstone certificate {args.subject} --data {args.data} -o {args.subject}-erasure.json")
+    _next_steps(vault, args)
     return 0
 
 
 # ---- certificate ----------------------------------------------------------
 
 def cmd_certificate(args) -> int:
-    vault = _open_vault(args.data)
+    vault = _open_vault(args.data, args.keys)
     if vault is None:
         return _no_vault(args.data)
     if vault.keys.has_key(args.subject):
-        return _err(f"'{args.subject}' has not been erased yet. Run: tombstone forget {args.subject}")
+        return _err(f"'{args.subject}' has not been erased yet. "
+                    f"Run: tombstone forget {shlex.quote(args.subject)}")
 
     anchor = None
     if args.anchor == "rekor":
@@ -116,10 +135,11 @@ def cmd_verify(args) -> int:
     except ValueError:
         return _err(f"{args.file} is not valid JSON")
 
-    report = verify_certificate(cert, online=not args.offline, rekor_url=args.rekor_url)
+    report = verify_certificate(cert, online=not args.offline, rekor_url=args.rekor_url,
+                                expect_key=args.expect_key)
 
     if args.data:
-        vault = _open_vault(args.data)
+        vault = _open_vault(args.data, args.keys)
         if vault is None:
             return _no_vault(args.data)
         try:
@@ -151,6 +171,26 @@ def cmd_verify(args) -> int:
     return 0 if passed else 1
 
 
+# ---- fingerprint ----------------------------------------------------------
+
+def cmd_fingerprint(args) -> int:
+    path = Path(args.rekor_key or Path(args.data) / "anchor_key.pem")
+    if not path.exists():
+        return _err(f"no signing key at '{path}'. One is created the first time you run: "
+                    "tombstone certificate SUBJECT --anchor rekor")
+    print(key_fingerprint(RekorAnchor(key_path=str(path)).public_key_pem()))
+    print("Publish this where people already trust you, such as your website. They can then run:\n"
+          "  tombstone verify certificate.json --expect-key FINGERPRINT", file=sys.stderr)
+    return 0
+
+
+def _fingerprint_arg(value: str) -> str:
+    try:
+        return normalize_fingerprint(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
 # ---- entry point ----------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -165,6 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--data", default=None if required_hint else DEFAULT_DATA, metavar="DIR",
                         help=("also re-check against the issuer's ledger in DIR" if required_hint
                               else f"Tombstone data folder (default: {DEFAULT_DATA})"))
+        sp.add_argument("--keys", default=None, metavar="DIR",
+                        help="key folder, if it moved since the vault was last used")
 
     f = sub.add_parser("forget", help="crypto-shred everything stored for a subject")
     f.add_argument("subject", help="the subject id used when the data was recorded")
@@ -188,10 +230,18 @@ def build_parser() -> argparse.ArgumentParser:
     data_opt(v, required_hint=True)
     v.add_argument("--offline", action="store_true", help="do not contact Rekor")
     v.add_argument("--strict", action="store_true", help="treat warnings as failures")
+    v.add_argument("--expect-key", metavar="FINGERPRINT", type=_fingerprint_arg,
+                   help="require this signing key (get the fingerprint from the issuer directly)")
     v.add_argument("--json", action="store_true", help="machine-readable output")
     v.add_argument("--rekor-url", default=REKOR_PUBLIC_URL,
                    help="the transparency log you trust (default: public Sigstore Rekor)")
     v.set_defaults(func=cmd_verify)
+
+    k = sub.add_parser("fingerprint", help="show the fingerprint of your certificate signing key")
+    k.add_argument("--data", default=DEFAULT_DATA, metavar="DIR",
+                   help=f"Tombstone data folder (default: {DEFAULT_DATA})")
+    k.add_argument("--rekor-key", metavar="PEM", help="signing key (default: DIR/anchor_key.pem)")
+    k.set_defaults(func=cmd_fingerprint)
     return p
 
 
@@ -201,7 +251,10 @@ def main(argv=None) -> int:
     if not getattr(args, "func", None):
         parser.print_help()
         return 2
-    return args.func(args)
+    try:
+        return args.func(args)
+    except KeyFolderError as e:
+        return _err(str(e))
 
 
 if __name__ == "__main__":

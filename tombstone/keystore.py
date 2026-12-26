@@ -25,6 +25,12 @@ Two ways to erase, neither depending on physically scrubbing the disk:
      becomes ciphertext that can never be unwrapped, so ALL data dies at once,
      even copies of wrapped keys an attacker squirreled away.
 
+BACKUPS
+Destroying a key only counts if no copy of the key survives. Keep the key
+folder OUT of the folder you back up with your data (Vault(..., key_dir=...)).
+If you back up the keys as well, expire those backups quickly: restoring an
+old key backup next to an old data backup brings an erased person back.
+
 HONEST LIMIT (documented, not hidden)
 The master key here lives in a local file. Truly hardened, it belongs in a
 KMS/HSM that performs and attests its own destruction. This module makes the
@@ -32,6 +38,7 @@ DESIGN correct; a KMS integration makes the DEPLOYMENT hardened. The
 wrap/unwrap interface is exactly what a KMS would slot into.
 """
 
+import hashlib
 import os
 import secrets
 from pathlib import Path
@@ -48,10 +55,18 @@ class KeyStore:
 
     def __init__(self, key_dir: str = ".tombstone_keys"):
         self.key_dir = Path(key_dir)
-        self.key_dir.mkdir(parents=True, exist_ok=True)
+        self.key_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._master_path = self.key_dir / "_master.key"
-        if not self._master_path.exists():
-            self._master_path.write_bytes(secrets.token_bytes(32))
+        # A random id marks this folder as an initialized key store. It lets a
+        # vault detect that it was pointed at the wrong folder, and it is why a
+        # destroyed master key stays destroyed: a new master is only ever
+        # created for a folder that has never been a key store.
+        self._id_path = self.key_dir / "_store.id"
+        if not self._id_path.exists():
+            if not self._master_path.exists() and not any(self.key_dir.glob("*.key")):
+                self._write_private(self._master_path, secrets.token_bytes(32))
+            self._write_private(self._id_path, secrets.token_hex(16).encode())
+        self.store_id = self._id_path.read_text().strip()
 
     # ---- master key handling ----
 
@@ -72,8 +87,23 @@ class KeyStore:
     # ---- per-subject keys (wrapped) ----
 
     def _key_path(self, subject_id: str) -> Path:
+        # Hashed, so two different ids can never land on the same file.
+        name = hashlib.sha256(subject_id.encode()).hexdigest()
+        return self.key_dir / f"{name}.key"
+
+    def _legacy_path(self, subject_id: str) -> Path | None:
+        """Where versions before 0.8 kept this key. Those names dropped
+        punctuation, so "user.1" and "user1" shared a file. Still read (and
+        destroyed) if present, never created."""
         safe = "".join(c for c in subject_id if c.isalnum() or c in "-_")
-        return self.key_dir / f"{safe}.key"
+        return None if safe == "_master" else self.key_dir / f"{safe}.key"
+
+    def _find(self, subject_id: str) -> Path | None:
+        """The existing key file for a subject, or None."""
+        for path in (self._key_path(subject_id), self._legacy_path(subject_id)):
+            if path is not None and path.exists():
+                return path
+        return None
 
     def _wrap(self, plaintext_key: bytes) -> bytes:
         aes = AESGCM(self._master())
@@ -87,17 +117,17 @@ class KeyStore:
 
     def create_key(self, subject_id: str) -> bytes:
         """Make/fetch a subject key. Only the WRAPPED form is ever on disk."""
-        path = self._key_path(subject_id)
-        if path.exists():
+        path = self._find(subject_id)
+        if path is not None:
             return self._unwrap(path.read_bytes())
         key = secrets.token_bytes(32)
-        path.write_bytes(self._wrap(key))
+        self._write_private(self._key_path(subject_id), self._wrap(key))
         return key
 
     def get_key(self, subject_id: str) -> bytes | None:
         """Usable key, or None if the subject OR the master key is gone."""
-        path = self._key_path(subject_id)
-        if not path.exists():
+        path = self._find(subject_id)
+        if path is None:
             return None
         try:
             return self._unwrap(path.read_bytes())
@@ -106,18 +136,28 @@ class KeyStore:
 
     def destroy_key(self, subject_id: str) -> bool:
         """Erase ONE subject: destroy their wrapped key."""
-        path = self._key_path(subject_id)
-        if not path.exists():
-            return False
-        self._secure_unlink(path)
-        return True
+        destroyed = False
+        while (path := self._find(subject_id)) is not None:
+            self._secure_unlink(path)
+            destroyed = True
+        return destroyed
 
     def has_key(self, subject_id: str) -> bool:
-        if not self._key_path(subject_id).exists():
-            return False
-        return self._master_path.exists()
+        return self._find(subject_id) is not None and self._master_path.exists()
 
     # ---- helpers ----
+
+    @staticmethod
+    def _write_private(path: Path, data: bytes) -> None:
+        """Create a file only its owner can read. Written to a temporary name
+        first, so a crash cannot leave a half-written key behind."""
+        tmp = path.with_name(path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
 
     @staticmethod
     def _secure_unlink(path: Path) -> None:

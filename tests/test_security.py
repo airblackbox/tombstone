@@ -94,7 +94,7 @@ def test_hoarded_wrapped_key_useless_after_master_erase(tmp_path):
     base = tmp_path / "data"
     v = Vault(str(base))
     ref = v.record("dave", "Dave, dave@example.com", location="users")
-    wrapped = (base / "keys" / "dave.key").read_bytes()  # attacker hoards this
+    wrapped = v.keys._key_path("dave").read_bytes()  # attacker hoards this
     v.crypto_erase_all()
     # The hoarded wrapped bytes are not a usable key for any blob.
     for blob in (base / "blobs").glob("*.blob"):

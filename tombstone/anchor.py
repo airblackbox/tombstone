@@ -56,6 +56,16 @@ class AnchorError(Exception):
     """The external service refused or could not be reached."""
 
 
+def key_fingerprint(public_key_pem: str | bytes) -> str:
+    """SHA-256 of a public key (its DER encoding), as 64 hex characters.
+    Publish yours, so people can check that a certificate is really from you."""
+    pem = public_key_pem.encode() if isinstance(public_key_pem, str) else public_key_pem
+    der = serialization.load_pem_public_key(pem).public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    return hashlib.sha256(der).hexdigest()
+
+
 # ---------------------------------------------------------------------------
 # Local (non-independent) anchor: for tests and offline work.
 # ---------------------------------------------------------------------------

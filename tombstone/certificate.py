@@ -23,10 +23,15 @@ prove that no unencrypted copy exists elsewhere. Say so when you hand it over.
 status is "pass", "fail", or "warn" (a limitation worth knowing, not a failure).
 """
 
+import base64
 import hashlib
+import re
 import time
 
-from .anchor import REKOR_PUBLIC_URL, RekorAnchor, AnchorError
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from .anchor import REKOR_PUBLIC_URL, RekorAnchor, AnchorError, key_fingerprint, statement_bytes
 from .ledger import Ledger
 
 PASS, FAIL, WARN = "pass", "fail", "warn"
@@ -44,12 +49,36 @@ def _when(ts) -> str:
         return "unknown time"
 
 
-def _fingerprint(pem: str) -> str:
-    return hashlib.sha256(pem.strip().encode()).hexdigest()[:16]
+def normalize_fingerprint(value: str) -> str:
+    """Accept a fingerprint with spaces, colons, capitals or a sha256: prefix.
+    The whole value is required: a shortened one can be forged."""
+    fp = re.sub(r"[\s:]", "", value.lower().removeprefix("sha256:"))
+    if not re.fullmatch(r"[0-9a-f]{64}", fp):
+        raise ValueError("a key fingerprint is 64 hexadecimal characters")
+    return fp
+
+
+def _check_signer(receipt, expected: str) -> tuple[bool, str]:
+    """Is the anchored log root signed by the key the verifier expects?"""
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("anchor"), dict):
+        return False, "the certificate has no Rekor anchor, so nothing in it is signed"
+    inner = receipt["anchor"]
+    try:
+        actual = key_fingerprint(inner["public_key_pem"])
+        if actual != expected:
+            return False, f"signed by a different key: {actual}"
+        serialization.load_pem_public_key(inner["public_key_pem"].encode()).verify(
+            base64.b64decode(inner["signature_b64"]),
+            statement_bytes(receipt["size"], receipt["root"]),
+            ec.ECDSA(hashes.SHA256()),
+        )
+    except Exception:  # untrusted input: missing, malformed or forged
+        return False, "the signature does not verify under the expected key"
+    return True, "the log root is signed by the key you expected"
 
 
 def verify_certificate(cert: dict, online: bool = True, rekor_url: str = REKOR_PUBLIC_URL,
-                       transport=None) -> dict:
+                       transport=None, expect_key: str | None = None) -> dict:
     """Check a certificate on its own. See the module docstring for scope.
 
     online:     fetch the Rekor entry and check it live (default). With False,
@@ -57,6 +86,9 @@ def verify_certificate(cert: dict, online: bool = True, rekor_url: str = REKOR_P
     rekor_url:  the transparency log you trust. A receipt that points anywhere
                 else is rejected, so a forged certificate cannot send you to a
                 look-alike log it controls.
+    expect_key: the issuer's key fingerprint, obtained from them directly (their
+                website, a contract). Without it the checks show that SOMEONE
+                published this log root, not that a particular company did.
     transport:  swap the HTTP layer (tests).
     """
     checks: list[dict] = []
@@ -118,6 +150,18 @@ def verify_certificate(cert: dict, online: bool = True, rekor_url: str = REKOR_P
         _check(checks, "issuer report", FAIL,
                "the certificate itself says the key was present or the ledger was not intact")
 
+    if proof.get("indexes_deleted"):
+        _check(checks, "search indexes", PASS,
+               f"issuer reported vectors deleted from {proof['indexes_deleted']} (self-reported). "
+               "Older backups of an index can still hold its embedding numbers.")
+    if proof.get("keys_kept_apart") is True:
+        _check(checks, "key storage", PASS,
+               "issuer reported keys kept in a separate folder from the data (self-reported)")
+    else:
+        _check(checks, "key storage", WARN,
+               "keys were not kept apart from the data: restoring a backup of that folder from "
+               "before the erasure would bring the data back")
+
     # 5. External anchor ----------------------------------------------------
     receipt = cert.get("anchor")
     if receipt is None:
@@ -153,12 +197,20 @@ def verify_certificate(cert: dict, online: bool = True, rekor_url: str = REKOR_P
             except Exception as e:  # malformed receipt fields
                 ok, msg, facts = False, f"anchor receipt could not be checked: {e}", {}
             if ok:
-                key_fp = _fingerprint(facts.get("public_key_pem", ""))
+                key_fp = key_fingerprint(facts["public_key_pem"])
                 _check(checks, "external anchor", PASS,
                        f"{msg}, published {_when(facts.get('integrated_time'))} "
                        f"(signing key fingerprint {key_fp})")
             else:
                 _check(checks, "external anchor", FAIL, msg)
+
+    # 6. Who signed it -------------------------------------------------------
+    if expect_key is not None:
+        try:
+            signed, msg = _check_signer(receipt, normalize_fingerprint(expect_key))
+        except ValueError as e:
+            signed, msg = False, str(e)
+        _check(checks, "signer", PASS if signed else FAIL, msg)
 
     ok = all(c["status"] != FAIL for c in checks)
     return {"ok": ok, "subject_id": subject, "checks": checks}
