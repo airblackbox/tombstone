@@ -1,0 +1,86 @@
+name: Release
+
+# Publishing a GitHub release builds the package, tests that exact build, and
+# uploads it to PyPI. A version on PyPI can never be replaced, so nothing is
+# uploaded unless every check passes. "Run workflow" does all but the upload.
+#
+# PyPI Trusted Publishing: no token is stored. The publisher registered on PyPI
+# must name this repository, release.yml, and the environment "pypi".
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - name: The version must match in the package, the module and the tag
+        run: |
+          built=$(ls dist/*.tar.gz | sed -E 's/.*-([0-9][^-]*)\.tar\.gz/\1/')
+          module=$(sed -nE 's/^__version__ = "(.*)"/\1/p' tombstone/__init__.py)
+          echo "built=$built module=$module ref=$GITHUB_REF_NAME"
+          [ "$built" = "$module" ] || { echo "::error::pyproject.toml says $built, __init__.py says $module"; exit 1; }
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            [ "${GITHUB_REF_NAME#v}" = "$built" ] || { echo "::error::tag $GITHUB_REF_NAME does not match $built"; exit 1; }
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.10"
+            cryptography: "cryptography==42.0.0"   # the oldest version we allow
+          - python: "3.13"
+            cryptography: "cryptography"
+    steps:
+      - uses: actions/checkout@v4          # for the tests only
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Test the built package, away from the source
+        run: |
+          python -m pip install "$(ls dist/*.whl)[langchain]" "${{ matrix.cryptography }}" pytest
+          mkdir "$RUNNER_TEMP/w"
+          cp -r tests attack.py "$RUNNER_TEMP/w"
+          cd "$RUNNER_TEMP/w"
+          python -c "import tombstone; assert 'site-packages' in tombstone.__file__, tombstone.__file__"
+          python -m pytest -q tests
+          python attack.py
+          tombstone --version
+
+  publish:
+    needs: verify
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

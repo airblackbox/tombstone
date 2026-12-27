@@ -202,7 +202,7 @@ Every `tools/call` is checked before it reaches the server:
 
 The agent gets a normal tool result with `isError: true` and a plain-English reason. The decision is sealed to the ledger.
 
-![Tombstone blocks an agent from deleting real files, then proves it](demo.gif)
+![Tombstone blocks an agent from deleting real files, then proves it](https://raw.githubusercontent.com/airblackbox/tombstone/main/demo.gif)
 
 ### Two lines in Python
 
