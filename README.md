@@ -1,6 +1,8 @@
 # Tombstone
 
 [![tests](https://github.com/airblackbox/tombstone/actions/workflows/tests.yml/badge.svg)](https://github.com/airblackbox/tombstone/actions/workflows/tests.yml)
+[![PyPI](https://img.shields.io/pypi/v/tombstone-ai)](https://pypi.org/project/tombstone-ai/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/airblackbox/tombstone/blob/main/LICENSE)
 
 **Other tools prove you deleted the row. Tombstone makes the copies you missed unreadable, backups included, and gives you a receipt anyone can check.**
 
@@ -12,24 +14,51 @@ Tombstone is a small Python library that does three things:
 - **Proves it on a ledger nobody can quietly rewrite.** Every store, copy, decision and erasure is one entry in a hash-chained, Merkle-tree ledger. The ledger's root can be anchored in [Sigstore Rekor](https://rekor.sigstore.dev), a public append-only log, so rewriting history would mean rewriting a log you don't control.
 - **Guards the agents that touch the data.** An MCP proxy or a two-line wrapper sits between your AI agents and your tools. It blocks destructive calls on protected paths, blocks tool arguments that carry a protected person's data, kills runaway loops, and records every decision to the same ledger.
 
-Runs locally. One dependency (`cryptography`). Apache 2.0.
+Runs locally. One dependency (`cryptography`). Python 3.10+. Apache 2.0.
+
+```bash
+pip install tombstone-ai
+```
+
+The name `tombstone` on PyPI belongs to an unrelated project. You install `tombstone-ai`, then `import tombstone`, and the command is `tombstone`.
 
 ## Try it in 60 seconds
+
+Store a made-up person in two places, with the keys in their own folder. Save this as `try_it.py` and run `python try_it.py`:
+
+```python
+from tombstone import Vault
+
+vault = Vault("tombstone_data", key_dir="tombstone_keys")
+vault.record("user-42", "Ada Example, ada@example.com", location="users_table")
+vault.store_at("user-42", "vector_store", "Allergic to peanuts")
+```
+
+Now they ask to be forgotten:
+
+```bash
+tombstone forget user-42                        # destroy their key: every copy dies
+tombstone certificate user-42 -o cert.json      # write the proof, with no personal data in it
+tombstone verify cert.json                      # check it, as an auditor would
+```
+
+The last line reads `VERIFIED, with warnings above.` The warning is there because the certificate is not anchored yet. Add `--anchor rekor` to the second command to publish one hash to a public log, so that nobody has to take your word for it.
+
+Now change one character of the subject id inside `cert.json` and verify it again: `NOT VERIFIED`.
+
+To see an attempt to rewrite history get caught, run the longer demo from a clone:
 
 ```bash
 git clone https://github.com/airblackbox/tombstone
 cd tombstone
-pip install .
 python demo/demo_certificate.py
 ```
-
-You will watch one person's data spread across four locations, get erased with a single key destruction, receive an erasure certificate that contains no personal data, and see that certificate catch a rewrite of history.
-
-Add `TOMBSTONE_REKOR=1` to anchor the certificate in Sigstore Rekor for real. The certificate then carries a log index anyone can look up.
 
 ## The Backup Resurrection Test
 
 You deleted someone. Last night's backup still has them. Restore it: are they back?
+
+From a clone of this repository:
 
 ```bash
 pip install chromadb                       # optional: adds a real vector database to the test
@@ -213,8 +242,10 @@ tb = Tombstone(protect=["./data"], budget=50)
 tools = tb.guard_all(tools)      # plain functions or LangChain tools
 ```
 
+From a clone:
+
 ```bash
-PYTHONPATH=. python3 demo/demo_agent_guardrail.py   # scripted agent, blocked and killed
+python3 demo/demo_agent_guardrail.py   # scripted agent, blocked and killed
 pip install flask && python3 cockpit.py             # same thing in the browser, http://127.0.0.1:5001
 ```
 
@@ -242,7 +273,7 @@ ok, msg = ledger.check_anchor(receipt, RekorAnchor())
 
 ## Everything else that is in the box
 
-Each has a runnable demo. Run from the repo root.
+Each has a runnable demo. Run them from a clone, in its top folder. **Several of them delete and recreate a `tombstone_data` folder in the folder you run them from, so never run them where you keep a real vault.**
 
 | What | Demo | Notes |
 |---|---|---|
@@ -256,17 +287,14 @@ Each has a runnable demo. Run from the repo root.
 | Attack your own ledger | `python attack.py` | forge, reorder, truncate, recover, evade: all defended |
 | Real LLM agents, stopped | `demo/demo_langchain_agent.py`, `demo/injection_attack.py`, `demo/runaway_agents.py` | need `ANTHROPIC_API_KEY` |
 
-## Install
+## Optional extras
 
 ```bash
-pip install tombstone-ai               # core: cryptography only
 pip install "tombstone-ai[chroma]"     # adds the Chroma connector
 pip install "tombstone-ai[mem0]"       # adds the Mem0 connector
 pip install "tombstone-ai[cockpit]"    # adds flask for the browser demo
 pip install "tombstone-ai[langchain]"  # adds langchain-core for guarded LangChain tools
 ```
-
-The package is `tombstone-ai` on PyPI (the name `tombstone` belongs to an unrelated project). You still `import tombstone`, and the command is `tombstone`.
 
 From a clone, for development:
 
@@ -275,4 +303,6 @@ pip install -e ".[dev]"
 pytest tests/                          # connector tests are skipped unless chromadb and mem0ai are installed
 ```
 
-Python 3.10+. Apache 2.0.
+## Part of AIR Blackbox
+
+Tombstone proves that data was erased. [AIR Blackbox](https://github.com/airblackbox/airblackbox) records what your AI did, in a file anyone can check. Each works without the other.
